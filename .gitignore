@@ -1,0 +1,6 @@
+/build/
+/gitlux.exe
+/test*.exe
+/test.c
+/zlib1.def
+/libz.a

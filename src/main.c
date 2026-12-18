@@ -1,0 +1,178 @@
+#include "gitlux.h"
+
+#include <ctype.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#ifdef _WIN32
+#include <direct.h>
+#define GL_GETCWD _getcwd
+#else
+#include <unistd.h>
+#define GL_GETCWD getcwd
+#endif
+
+static void print_usage(FILE *output)
+{
+    fprintf(output,
+        "Usage:\n"
+        "  gitlux build [<repository>]\n"
+        "  gitlux query --node <name> [--repo <repository>] [--format json]\n"
+        "\n"
+        "Commands:\n"
+        "  build    Index a repository and write .gitlux/graph.bin\n"
+        "  query    Find nodes and print matching graph information\n");
+}
+
+static int contains_ignore_case(const char *text, const char *needle)
+{
+    if (!*needle) return 1;
+    size_t text_length = strlen(text), needle_length = strlen(needle);
+    if (needle_length > text_length) return 0;
+    for (size_t i = 0; i <= text_length - needle_length; ++i) {
+        size_t j = 0;
+        for (; j < needle_length; ++j) {
+            if (tolower((unsigned char)text[i + j]) !=
+                tolower((unsigned char)needle[j])) break;
+        }
+        if (j == needle_length) return 1;
+    }
+    return 0;
+}
+
+static int build_command(int argc, char **argv)
+{
+    const char *input = argc >= 3 ? argv[2] : ".";
+    char root[4096];
+    printf("Resolving repository: %s\n", input);
+    if (gl_find_repository(input, root, sizeof(root)) != 0) {
+        fprintf(stderr, "gitlux: not a Git repository: %s\n", input);
+        return 1;
+    }
+    printf("Repository found: %s\n", root);
+    printf("Building graph...\n");
+    gl_graph graph;
+    if (gl_build_repository(root, &graph) != 0) {
+        fprintf(stderr, "gitlux: failed to index repository: %s\n", root);
+        return 1;
+    }
+    int result = gl_save_graph(root, &graph);
+    if (result == 0) {
+        size_t file_count = 0, dir_count = 0, symbol_count = 0;
+        size_t commit_count = 0, author_count = 0;
+        for (size_t i = 0; i < graph.node_count; ++i) {
+            switch (graph.nodes[i].type) {
+                case GL_NODE_FILE: ++file_count; break;
+                case GL_NODE_DIR: ++dir_count; break;
+                case GL_NODE_SYMBOL: ++symbol_count; break;
+                case GL_NODE_COMMIT: ++commit_count; break;
+                case GL_NODE_AUTHOR: ++author_count; break;
+            }
+        }
+        printf("Graph created: %s/.gitlux/graph.bin\n", root);
+        printf("  Files: %zu\n", file_count);
+        printf("  Directories: %zu\n", dir_count);
+        printf("  Symbols: %zu\n", symbol_count);
+        printf("  Commits: %zu\n", commit_count);
+        printf("  Authors: %zu\n", author_count);
+        printf("  Edges: %zu\n", graph.edge_count);
+        printf("Build complete: indexed %zu nodes and %zu edges\n",
+               graph.node_count, graph.edge_count);
+    } else {
+        fprintf(stderr, "gitlux: failed to save graph\n");
+    }
+    gl_graph_free(&graph);
+    return result == 0 ? 0 : 1;
+}
+
+static int query_command(int argc, char **argv)
+{
+    const char *name = NULL;
+    const char *repo = ".";
+    int json = 0;
+    for (int i = 2; i < argc; ++i) {
+        if (strcmp(argv[i], "--node") == 0 && i + 1 < argc) {
+            name = argv[++i];
+        } else if (strcmp(argv[i], "--repo") == 0 && i + 1 < argc) {
+            repo = argv[++i];
+        } else if (strcmp(argv[i], "--format") == 0 && i + 1 < argc) {
+            ++i;
+            if (strcmp(argv[i], "json") == 0) json = 1;
+            else {
+                fprintf(stderr, "gitlux: unsupported format: %s\n", argv[i]);
+                return 1;
+            }
+        } else {
+            fprintf(stderr, "gitlux: unknown query option: %s\n", argv[i]);
+            return 1;
+        }
+    }
+    if (!name) {
+        fprintf(stderr, "gitlux: query requires --node <name>\n");
+        return 1;
+    }
+    char root[4096];
+    if (gl_find_repository(repo, root, sizeof(root)) != 0) {
+        fprintf(stderr, "gitlux: not a Git repository: %s\n", repo);
+        return 1;
+    }
+    gl_graph graph;
+    if (gl_load_graph(root, &graph) != 0) {
+        fprintf(stderr, "gitlux: graph not found; run 'gitlux build %s'\n", root);
+        return 1;
+    }
+    if (json) {
+        gl_graph matches;
+        gl_graph_init(&matches);
+        int found = 0;
+        for (size_t i = 0; i < graph.node_count; ++i) {
+            const gl_node *node = &graph.nodes[i];
+            if (contains_ignore_case(node->name, name) ||
+                (node->path && contains_ignore_case(node->path, name))) {
+                gl_graph_add_node(&matches, node->type, node->name, node->path);
+                found = 1;
+            }
+        }
+        gl_export_json(&matches, stdout);
+        gl_graph_free(&matches);
+        gl_graph_free(&graph);
+        return found ? 0 : 1;
+    } else {
+        int found = 0;
+        for (size_t i = 0; i < graph.node_count; ++i) {
+            const gl_node *node = &graph.nodes[i];
+            if (contains_ignore_case(node->name, name) ||
+                (node->path && contains_ignore_case(node->path, name))) {
+                printf("%s\t%s\t%s\n", gl_node_type_name(node->type),
+                       node->name, node->path ? node->path : "");
+                found = 1;
+            }
+        }
+        if (!found) {
+            fprintf(stderr, "gitlux: no node matched '%s'\n", name);
+            gl_graph_free(&graph);
+            return 1;
+        }
+    }
+    gl_graph_free(&graph);
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc < 2) {
+        print_usage(stderr);
+        return 1;
+    }
+    if (strcmp(argv[1], "build") == 0) return build_command(argc, argv);
+    if (strcmp(argv[1], "query") == 0) return query_command(argc, argv);
+    if (strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0 ||
+        strcmp(argv[1], "help") == 0) {
+        print_usage(stdout);
+        return 0;
+    }
+    fprintf(stderr, "gitlux: unknown command: %s\n", argv[1]);
+    print_usage(stderr);
+    return 1;
+}
