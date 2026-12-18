@@ -19,7 +19,7 @@ static void print_usage(FILE *output)
 {
     fprintf(output,
         "Usage:\n"
-        "  gitlux build [<repository>] [--parser lexical|tree-sitter]\n"
+        "  gitlux build [<repository>] [--parser lexical|tree-sitter] [--exclude <directory>]...\n"
         "  gitlux query --node <name> [--repo <repository>] [--format <format>] [--output <file>]\n"
         "  gitlux export [--repo <repository>] [--format <format>] [--output <file>]\n"
         "  gitlux heatmap [--repo <repository>] [--format csv|json] [--output <file>]\n"
@@ -93,34 +93,72 @@ static int contains_ignore_case(const char *text, const char *needle)
     return 0;
 }
 
+static int normalize_excluded_dir(char *path)
+{
+    for (char *p = path; *p; ++p)
+        if (*p == '\\') *p = '/';
+    while (path[0] == '.' && path[1] == '/')
+        memmove(path, path + 2, strlen(path + 2) + 1);
+    size_t length = strlen(path);
+    while (length && path[length - 1] == '/') path[--length] = '\0';
+    if (!length || path[0] == '/' || strchr(path, ':')) return -1;
+    const char *part = path;
+    for (const char *p = path;; ++p) {
+        if (*p != '/' && *p != '\0') continue;
+        size_t part_length = (size_t)(p - part);
+        if (!part_length || (part_length == 1 && part[0] == '.') ||
+            (part_length == 2 && part[0] == '.' && part[1] == '.')) return -1;
+        if (!*p) break;
+        part = p + 1;
+    }
+    return 0;
+}
+
 static int build_command(int argc, char **argv)
 {
     const char *input = NULL, *parser = "lexical";
+    const char **excluded_dirs = calloc((size_t)argc, sizeof(*excluded_dirs));
+    size_t excluded_count = 0;
+    int exit_code = 1;
+    if (!excluded_dirs) {
+        fprintf(stderr, "gitlux: cannot allocate exclusions\n");
+        return 1;
+    }
     for (int i = 2; i < argc; ++i) {
         if (strcmp(argv[i], "--parser") == 0 && i + 1 < argc) parser = argv[++i];
+        else if (strcmp(argv[i], "--exclude") == 0 && i + 1 < argc) {
+            char *path = argv[++i];
+            if (path[0] == '-' || normalize_excluded_dir(path) != 0) {
+                fprintf(stderr, "gitlux: invalid exclusion; use a repository-relative directory: %s\n", path);
+                goto done;
+            }
+            excluded_dirs[excluded_count++] = path;
+        }
         else if (argv[i][0] != '-' && !input) input = argv[i];
         else {
             fprintf(stderr, "gitlux: unknown build option: %s\n", argv[i]);
-            return 1;
+            goto done;
         }
     }
     if (!input) input = ".";
-    if (gl_select_parser(parser) != 0) return 1;
+    if (gl_select_parser(parser) != 0) goto done;
     char root[4096];
     printf("Resolving repository: %s\n", input);
     if (gl_find_repository(input, root, sizeof(root)) != 0) {
         fprintf(stderr, "gitlux: not a Git repository: %s\n", input);
-        return 1;
+        goto done;
     }
     printf("Repository found: %s\n", root);
     printf("Building graph...\n");
+    for (size_t i = 0; i < excluded_count; ++i)
+        printf("  Excluding directory: %s\n", excluded_dirs[i]);
     gl_graph graph;
-    if (gl_build_repository(root, &graph) != 0) {
+    if (gl_build_repository(root, &graph, excluded_dirs, excluded_count) != 0) {
         fprintf(stderr, "gitlux: failed to index repository: %s\n", root);
-        return 1;
+        goto done;
     }
     int result = gl_save_graph(root, &graph);
-    if (result == 0 && gl_save_history_state(root) != 0) {
+    if (result == 0 && !excluded_count && gl_save_history_state(root) != 0) {
         fprintf(stderr, "gitlux: warning: could not save incremental history state\n");
     }
     if (result == 0) {
@@ -148,7 +186,10 @@ static int build_command(int argc, char **argv)
         fprintf(stderr, "gitlux: failed to save graph\n");
     }
     gl_graph_free(&graph);
-    return result == 0 ? 0 : 1;
+    exit_code = result == 0 ? 0 : 1;
+done:
+    free(excluded_dirs);
+    return exit_code;
 }
 
 static int query_command(int argc, char **argv)

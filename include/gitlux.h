@@ -57,7 +57,8 @@ const char *gl_node_type_name(gl_node_type type);
 const char *gl_edge_type_name(gl_edge_type type);
 
 int gl_find_repository(const char *path, char *root, size_t root_size);
-int gl_build_repository(const char *repo_root, gl_graph *graph);
+int gl_build_repository(const char *repo_root, gl_graph *graph,
+                        const char *const *excluded_dirs, size_t excluded_count);
 int gl_save_history_state(const char *repo_root);
 
 int gl_extract_source(const char *repo_root, const char *relative_path,

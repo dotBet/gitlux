@@ -40,6 +40,21 @@ The build command indexes tracked files and Git history and stores the graph in
 Tracked files are reparsed; history is reused when the cached HEAD is an ancestor
 of the current HEAD. Otherwise, history is rebuilt.
 
+To exclude folders from a build, repeat `--exclude` with repository-relative
+directory paths:
+
+```powershell
+.\gitlux.exe build C:\path\to\repo --exclude tests --exclude src\generated
+```
+
+Paths are matched case-sensitively at directory boundaries. Exclusions apply to
+tracked files and changed files in Git history, including co-change results.
+Commit and author nodes remain, even for commits changing only excluded files.
+Import names extracted from other files are unresolved text and may still refer
+to excluded paths or appear as rows in the heatmap. Exclusions apply only to
+that build and must be supplied again; builds with exclusions rebuild history
+rather than reuse the cache.
+
 Build output reports repository discovery, Git commits, source files as they are
 opened, extracted symbols and imports, and a final node/edge summary.
 

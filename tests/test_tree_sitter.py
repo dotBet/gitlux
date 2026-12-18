@@ -53,3 +53,11 @@ with tempfile.TemporaryDirectory(prefix="gitlux-ts-") as directory:
                for edge in graph["edges"])
     assert any(edge["type"] == "imports" and by_id[edge["source"]]["name"] == "schema.sql" and
                by_id[edge["target"]]["name"] == "sql_table" for edge in graph["edges"])
+    (root / "tests").mkdir()
+    (root / "tests" / "excluded.py").write_text("def excluded_symbol():\n    pass\n", encoding="utf-8")
+    run(git, "add", "tests")
+    run(git, "commit", "-qm", "add tests")
+    run(binary, "build", str(root), "--parser", "tree-sitter", "--exclude", "tests")
+    graph = json.loads(run(binary, "export", "--repo", str(root)).stdout)
+    assert not any(node["name"] == "excluded_symbol" or node["path"] == "tests/excluded.py"
+                   for node in graph["nodes"])

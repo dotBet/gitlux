@@ -57,7 +57,17 @@ static int add_file(gl_graph *graph, const char *root, const char *path)
     return result;
 }
 
-static int index_files(git_repository *repo, const char *root, gl_graph *graph)
+static int is_excluded(const char *path, const char *const *dirs, size_t count)
+{
+    for (size_t i = 0; i < count; ++i) {
+        size_t length = strlen(dirs[i]);
+        if (strncmp(path, dirs[i], length) == 0 && path[length] == '/') return 1;
+    }
+    return 0;
+}
+
+static int index_files(git_repository *repo, const char *root, gl_graph *graph,
+                       const char *const *dirs, size_t count)
 {
     git_index *index = NULL;
     int result = -1;
@@ -67,7 +77,12 @@ static int index_files(git_repository *repo, const char *root, gl_graph *graph)
     }
     for (size_t i = 0; i < git_index_entrycount(index); ++i) {
         const git_index_entry *entry = git_index_get_byindex(index, i);
-        if (!entry || git_index_entry_stage(entry) != 0) {
+        if (!entry) {
+            fprintf(stderr, "gitlux: cannot read Git index entry\n");
+            goto done;
+        }
+        if (is_excluded(entry->path, dirs, count)) continue;
+        if (git_index_entry_stage(entry) != 0) {
             fprintf(stderr, "gitlux: cannot index unmerged entries\n");
             goto done;
         }
@@ -87,7 +102,7 @@ done:
 }
 
 static int add_commit(git_repository *repo, const char *root, gl_graph *graph,
-                      const git_oid *oid)
+                      const git_oid *oid, const char *const *dirs, size_t dir_count)
 {
     git_commit *commit = NULL, *parent = NULL;
     git_tree *tree = NULL, *old_tree = NULL;
@@ -129,7 +144,9 @@ static int add_commit(git_repository *repo, const char *root, gl_graph *graph,
         const git_diff_delta *delta = git_diff_get_delta(diff, i);
         const char *path = delta->status == GIT_DELTA_DELETED ?
             delta->old_file.path : delta->new_file.path;
-        if (!path || add_file(graph, root, path) != 0) goto done;
+        if (!path) goto done;
+        if (is_excluded(path, dirs, dir_count)) continue;
+        if (add_file(graph, root, path) != 0) goto done;
         const gl_node *file = gl_graph_find_node(graph, GL_NODE_FILE, path);
         if (!file || gl_graph_add_edge(graph, GL_EDGE_MODIFIED_BY, file->id, commit_id) != 0)
             goto done;
@@ -152,7 +169,7 @@ done:
 }
 
 static int walk_commits(git_repository *repo, const char *root, gl_graph *graph,
-                        const git_oid *hide)
+                        const git_oid *hide, const char *const *dirs, size_t dir_count)
 {
     git_revwalk *walk = NULL;
     git_oid oid;
@@ -167,7 +184,7 @@ static int walk_commits(git_repository *repo, const char *root, gl_graph *graph,
     if (status != 0) goto done;
     if (hide && git_revwalk_hide(walk, hide) != 0) goto done;
     while ((status = git_revwalk_next(&oid, walk)) == 0) {
-        if (add_commit(repo, root, graph, &oid) != 0) goto done;
+        if (add_commit(repo, root, graph, &oid, dirs, dir_count) != 0) goto done;
     }
     if (status == GIT_ITEROVER) result = 0;
 done:
@@ -276,7 +293,8 @@ done:
     return result;
 }
 
-int gl_build_repository(const char *repo_root, gl_graph *graph)
+int gl_build_repository(const char *repo_root, gl_graph *graph,
+                        const char *const *excluded_dirs, size_t excluded_count)
 {
     git_repository *repo = NULL;
     int result = -1;
@@ -287,18 +305,20 @@ int gl_build_repository(const char *repo_root, gl_graph *graph)
         goto done;
     }
     printf("  Reading Git index and repository files...\n");
-    if (index_files(repo, repo_root, graph) != 0) goto done;
+    if (index_files(repo, repo_root, graph, excluded_dirs, excluded_count) != 0) goto done;
 #ifdef GITLUX_TREE_SITTER
     if (gl_resolve_tree_sitter_calls(graph) != 0) goto done;
 #endif
     git_oid previous;
-    int cached = load_history_state(repo, repo_root, graph, &previous);
+    int cached = excluded_count ? 0 : load_history_state(repo, repo_root, graph, &previous);
     if (cached < 0) {
         fprintf(stderr, "gitlux: failed to load incremental history\n");
         goto done;
     }
     if (cached) printf("  Reusing cached history; indexing new commits...\n");
-    if (walk_commits(repo, repo_root, graph, cached ? &previous : NULL) != 0) goto done;
+    if (excluded_count) printf("  Exclusions specified; rebuilding Git history...\n");
+    if (walk_commits(repo, repo_root, graph, cached ? &previous : NULL,
+                     excluded_dirs, excluded_count) != 0) goto done;
     result = 0;
 done:
 #ifdef GITLUX_TREE_SITTER

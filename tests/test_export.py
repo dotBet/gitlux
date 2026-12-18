@@ -112,3 +112,47 @@ with tempfile.TemporaryDirectory(prefix="gitlux-export-") as directory:
     rebuilt = json.loads(export("json"))
     for kind in ("nodes", "edges"):
         assert normalize(merged[kind]) == normalize(rebuilt[kind])
+
+    for folder in ("tests", "tests/nested", "tests-more", "src/generated", "other/tests"):
+        (root / folder).mkdir(parents=True, exist_ok=True)
+    for path in ("tests/skip.py", "tests/nested/deep.py", "tests-more/keep.py",
+                 "src/generated/skip.py", "other/tests/keep.py"):
+        (root / path).write_text("def symbol_" + path.replace("/", "_").replace("-", "_").replace(".", "_") +
+                                 "():\n    pass\n", encoding="utf-8")
+    (root / "sample.py").write_text("def co_changed():\n    pass\n", encoding="utf-8")
+    run(git, "add", "tests", "tests-more", "src/generated", "other/tests", "sample.py")
+    run(git, "commit", "-qm", "add excluded and included files")
+    run(git, "rm", "-q", "tests/nested/deep.py")
+    run(git, "commit", "-qm", "delete excluded file")
+    run(binary, "build", str(root))
+    excluded = run(binary, "build", str(root), "--exclude", r".\tests\\",
+                   "--exclude", "src/generated/").stdout.decode()
+    assert "Reusing cached history" not in excluded
+    assert "Excluding directory: tests" in excluded
+    assert "Excluding directory: src/generated" in excluded
+    graph = json.loads(export("json"))
+    paths = {node["path"] for node in graph["nodes"] if node["type"] in ("file", "dir", "symbol")}
+    assert not any(path == "tests" or path.startswith("tests/") or
+                   path == "src/generated" or path.startswith("src/generated/") for path in paths), paths
+    assert "tests-more/keep.py" in paths and "other/tests/keep.py" in paths
+    heatmap = json.loads(run(binary, "heatmap", "--repo", str(root), "--format", "json").stdout)
+    assert not any(path.startswith(("tests/", "src/generated/")) for path in heatmap["files"])
+    nodes = {node["id"]: node for node in graph["nodes"]}
+    assert all(not nodes[edge["source"]]["name"].startswith(("tests/", "src/generated/"))
+               for edge in graph["edges"] if edge["type"] == "modified_by")
+    commit_count = int(run(git, "rev-list", "--count", "HEAD").stdout)
+    assert len([node for node in graph["nodes"] if node["type"] == "commit"]) == commit_count
+    output = run(binary, "build", str(root)).stdout.decode()
+    assert "Reusing cached history" not in output
+    restored = json.loads(export("json"))
+    assert any(node["path"] == "tests/nested/deep.py" for node in restored["nodes"])
+    assert any(node["path"] == "src/generated/skip.py" for node in restored["nodes"])
+    output = run(binary, "build", str(root)).stdout.decode()
+    assert "Reusing cached history" in output
+    for invalid in ("", ".", "../tests", "/tests", "src/../tests", "C:\\tests"):
+        result = subprocess.run([binary, "build", str(root), "--exclude", invalid],
+                                cwd=root, capture_output=True)
+        assert result.returncode != 0 and b"invalid exclusion" in result.stderr, invalid
+    result = subprocess.run([binary, "build", str(root), "--exclude"],
+                            cwd=root, capture_output=True)
+    assert result.returncode != 0
