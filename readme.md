@@ -16,7 +16,7 @@
 
 ```bash
 gitlux build ./path/to/repo
-gitlux query --node "main"
+gitlux query --repo ./path/to/repo --node "main"
 ```
 
 On Windows, when running from the CMake build directory, invoke the executable
@@ -35,17 +35,21 @@ cmake --install build --prefix C:\Tools\GitLux
 & C:\Tools\GitLux\bin\gitlux.exe --help
 ```
 
-The build command indexes tracked files and loose Git commit objects and stores
-the graph in `.gitlux/graph.bin` inside the repository. Run `gitlux build` again
-to rebuild the graph after repository changes.
+The build command indexes tracked files and Git history and stores the graph in
+`.gitlux/graph.bin` inside the repository. Run `gitlux build` again after changes.
+Tracked files are reparsed; history is reused when the cached HEAD is an ancestor
+of the current HEAD. Otherwise, history is rebuilt.
 
 Build output reports repository discovery, Git commits, source files as they are
 opened, extracted symbols and imports, and a final node/edge summary.
 
-Example JSON output:
+Export a complete graph, filter a query, or produce a co-change matrix:
 
 ```bash
-gitlux query --node "main" --format json
+gitlux query --repo ./path/to/repo --node "main" --format json
+gitlux export --repo ./path/to/repo --format ndjson
+gitlux export --repo ./path/to/repo --format dot --output graph.dot
+gitlux heatmap --repo ./path/to/repo --format csv --output heatmap.csv
 ```
 
 ## Output Formats & Graph Model
@@ -59,10 +63,22 @@ Export the graph to whatever fits your workflow:
 
 | Format | Flag | Best For |
 | :--- | :--- | :--- |
-| **JSON / NDJSON** | `--format json` | Piping into scripts, `jq`, or web visualizers |
+| **JSON** | `--format json` | Piping into scripts, `jq`, or web visualizers |
+| **NDJSON** | `--format ndjson` | Streaming node and edge records |
 | **Graphviz DOT** | `--format dot` | Quick architectural diagrams (`dot -Tsvg`) |
-| **CSV** | `--format csv` | Bulk loading into DuckDB, SQLite, or Pandas |
-| **Compact Binary** | `--format bin` | Fast incremental reloads on large repos |
+| **CSV** | `--format csv` | A combined table of node and edge records |
+| **Binary** | `--format bin` | Native graph serialization (same format as `graph.bin`) |
+| **DuckDB** | `--format duckdb` | Nodes and edges tables; optional native dependency |
+| **Parquet** | `--format parquet` | Separate nodes and edges files; optional native dependency |
+
+`export` writes to standard output unless `--output` is specified. `query` accepts
+the same formats and exports matching nodes and edges between them. Binary data
+should be redirected to a file. DuckDB and Parquet require `--output`: Parquet
+uses the provided path as a prefix for `.nodes.parquet` and `.edges.parquet`.
+Those formats refuse to overwrite existing files.
+
+The heatmap contains symmetric counts of commits in which each pair of files
+changed. For merge commits, changes are measured against the first parent.
 
 ## How It Works
 
@@ -76,11 +92,13 @@ Export the graph to whatever fits your workflow:
 - A C11-compatible compiler (`gcc` or `clang`)
 - `make` or `cmake` (3.16+)
 - zlib development headers and library
+- Git and network access at configure time to fetch the pinned libgit2 source
+- Optional: DuckDB development library for DuckDB/Parquet export
 
 ### Build from Source
 
 ```bash
-git clone [https://github.com/dotBet/GitLux.git](https://github.com/dotBet/GitLux.git)
+git clone https://github.com/dotBet/GitLux.git
 cd GitLux
 cmake -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
@@ -98,34 +116,43 @@ cmake --build build
 ctest --test-dir build --output-on-failure
 ```
 
-## MVP Status
+### Optional backends
 
-The initial implementation includes:
+To enable Tree-sitter for C, C++, Python, JavaScript, TypeScript, SQL, and C#:
 
-- `gitlux build [repository]`
-- `gitlux query --node <name> [--repo <repository>] [--format json]`
-- Typed file, directory, symbol, commit, and author nodes
-- Definition, import, contains, modified-by, and co-change edges
-- A lightweight C/C++, Python, JavaScript/TypeScript, Rust, Go, and Java lexer
-- Persistent graph indexes and JSON query output
+```bash
+cmake -S . -B build -DGITLUX_TREE_SITTER=ON
+cmake --build build
+gitlux build ./path/to/repo --parser tree-sitter
+```
 
-### MVP Limitations
+The default parser is `lexical`; extensions without a Tree-sitter grammar use the
+lexical parser. Tree-sitter resolves calls by same-file symbol name first, then
+by an unambiguous name in the graph; it is not type-aware. SQL table references
+are linked when their definitions can be resolved by name. Ambiguous or
+unresolved references may be omitted.
 
-- Loose Git objects are supported; packed-object repositories require an external
-  zlib-backed packed-object implementation.
-- Linked worktrees and submodules are not special-cased.
-- Git index versions 2 and 3 are supported; version 4 is rejected explicitly.
-- Parsing is lexical and does not provide type-aware or IDE-grade symbol resolution.
-- Graph export is currently JSON; the compact binary and Graphviz/DOT formats
-  remain planned output options.
+Enable DuckDB/Parquet using an installed DuckDB C library and header:
+
+```bash
+cmake -S . -B build -DGITLUX_DUCKDB=ON -DDUCKDB_INCLUDE_DIR=<include-dir> -DDUCKDB_LIBRARY=<library-file>
+cmake --build build
+gitlux export --repo ./path/to/repo --format duckdb --output graph.duckdb
+gitlux export --repo ./path/to/repo --format parquet --output graph
+```
+
+## Limitations
+
+- Submodule contents are not indexed automatically.
+- History edges describe actual changed paths, not rename detection; merge commits
+  are compared to their first parent.
+- Binary graph serialization uses native integer representation and is not a
+  cross-platform interchange format.
+- Lexical parsing and name-based Tree-sitter call resolution are not type-aware.
 
 ## Roadmap
-Direct .git repository walk
-Incremental re-indexing based on HEAD commit delta
-Pluggable tree-sitter backend option for deeper AST accuracy
-Native DuckDB / Parquet export
-Co-change heatmaps from git commit history
-Core graph engine in C11
+- Improve symbol and import resolution across languages.
+- Add portable, versioned binary interchange.
 
 ## Non-Goals
 Not a full LSP: GitLux trades live IDE-grade type checking for speed, simplicity, and zero-config polyglot coverage.

@@ -5,6 +5,24 @@
 #include <stdlib.h>
 #include <string.h>
 
+static int use_tree_sitter;
+
+int gl_select_parser(const char *name)
+{
+    if (strcmp(name, "lexical") == 0) {
+        use_tree_sitter = 0;
+        return 0;
+    }
+#ifdef GITLUX_TREE_SITTER
+    if (strcmp(name, "tree-sitter") == 0) {
+        use_tree_sitter = 1;
+        return 0;
+    }
+#endif
+    fprintf(stderr, "gitlux: parser '%s' is unavailable\n", name);
+    return -1;
+}
+
 static const char *extension_of(const char *path)
 {
     const char *dot = strrchr(path, '.');
@@ -155,6 +173,14 @@ static void extract_import(gl_graph *graph, const char *file_id, const char *fil
 int gl_extract_source(const char *repo_root, const char *relative_path,
                       gl_graph *graph)
 {
+#ifdef GITLUX_TREE_SITTER
+    if (use_tree_sitter) {
+        int result = gl_extract_tree_sitter(repo_root, relative_path, graph);
+        if (result != 1) return result;
+    }
+#else
+    (void)use_tree_sitter;
+#endif
     char full_path[8192];
     snprintf(full_path, sizeof(full_path), "%s/%s", repo_root, relative_path);
     FILE *file = fopen(full_path, "rb");

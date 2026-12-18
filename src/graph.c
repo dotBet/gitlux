@@ -92,6 +92,7 @@ void gl_graph_free(gl_graph *graph)
     }
     free(graph->nodes);
     free(graph->edges);
+    free(graph->edge_slots);
     memset(graph, 0, sizeof(*graph));
 }
 
@@ -109,9 +110,11 @@ const gl_node *gl_graph_find_node(gl_graph *graph, gl_node_type type,
 const gl_node *gl_graph_add_node(gl_graph *graph, gl_node_type type,
                                  const char *name, const char *path)
 {
-    const gl_node *existing = gl_graph_find_node(graph, type, name);
-    if (existing) {
-        return existing;
+    for (size_t i = 0; i < graph->node_count; ++i) {
+        const gl_node *existing = &graph->nodes[i];
+        if (existing->type == type && strcmp(existing->name, name) == 0 &&
+            (type != GL_NODE_SYMBOL || strcmp(existing->path, path ? path : "") == 0))
+            return existing;
     }
     if (graph->node_count == graph->node_capacity) {
         size_t capacity = graph->node_capacity ? graph->node_capacity * 2 : 64;
@@ -138,15 +141,48 @@ const gl_node *gl_graph_add_node(gl_graph *graph, gl_node_type type,
     return node;
 }
 
+static size_t gl_edge_hash(gl_edge_type type, const char *source, const char *target)
+{
+    uint64_t hash = gl_hash_text(source);
+    hash ^= gl_hash_text(target) + UINT64_C(0x9e3779b97f4a7c15) + (hash << 6) + (hash >> 2);
+    hash ^= (unsigned)type;
+    return (size_t)hash;
+}
+
+static int gl_grow_edge_slots(gl_graph *graph)
+{
+    size_t capacity = graph->edge_slot_capacity ? graph->edge_slot_capacity * 2 : 256;
+    if (capacity < graph->edge_slot_capacity || capacity > SIZE_MAX / sizeof(size_t)) return -1;
+    size_t *slots = calloc(capacity, sizeof(*slots));
+    if (!slots) return -1;
+    for (size_t i = 0; i < graph->edge_count; ++i) {
+        const gl_edge *edge = &graph->edges[i];
+        size_t slot = gl_edge_hash(edge->type, edge->source, edge->target) & (capacity - 1);
+        while (slots[slot]) slot = (slot + 1) & (capacity - 1);
+        slots[slot] = i + 1;
+    }
+    free(graph->edge_slots);
+    graph->edge_slots = slots;
+    graph->edge_slot_capacity = capacity;
+    return 0;
+}
+
 int gl_graph_add_edge(gl_graph *graph, gl_edge_type type,
                       const char *source_id, const char *target_id)
 {
-    for (size_t i = 0; i < graph->edge_count; ++i) {
-        if (graph->edges[i].type == type &&
-            strcmp(graph->edges[i].source, source_id) == 0 &&
-            strcmp(graph->edges[i].target, target_id) == 0) {
+    if (!source_id || !target_id) return -1;
+    if (!graph->edge_slot_capacity ||
+        graph->edge_count >= graph->edge_slot_capacity / 2) {
+        if (gl_grow_edge_slots(graph) != 0) return -1;
+    }
+    size_t slot = gl_edge_hash(type, source_id, target_id) & (graph->edge_slot_capacity - 1);
+    while (graph->edge_slots[slot]) {
+        const gl_edge *edge = &graph->edges[graph->edge_slots[slot] - 1];
+        if (edge->type == type && strcmp(edge->source, source_id) == 0 &&
+            strcmp(edge->target, target_id) == 0) {
             return 0;
         }
+        slot = (slot + 1) & (graph->edge_slot_capacity - 1);
     }
     if (graph->edge_count == graph->edge_capacity) {
         size_t capacity = graph->edge_capacity ? graph->edge_capacity * 2 : 128;
@@ -157,11 +193,17 @@ int gl_graph_add_edge(gl_graph *graph, gl_edge_type type,
         graph->edges = edges;
         graph->edge_capacity = capacity;
     }
-    gl_edge *edge = &graph->edges[graph->edge_count++];
+    gl_edge *edge = &graph->edges[graph->edge_count];
     edge->type = type;
     edge->source = gl_strdup(source_id);
     edge->target = gl_strdup(target_id);
-    return (!edge->source || !edge->target) ? -1 : 0;
+    if (!edge->source || !edge->target) {
+        free(edge->source);
+        free(edge->target);
+        return -1;
+    }
+    graph->edge_slots[slot] = ++graph->edge_count;
+    return 0;
 }
 
 const char *gl_node_type_name(gl_node_type type)
@@ -234,19 +276,9 @@ int gl_export_json_file(const gl_graph *graph, const char *path)
     return result;
 }
 
-int gl_save_graph(const char *repo_root, const gl_graph *graph)
+static int gl_write_graph(const gl_graph *graph, FILE *file)
 {
-    char directory[4096];
-    snprintf(directory, sizeof(directory), "%s/.gitlux", repo_root);
-#ifdef _WIN32
-    _mkdir(directory);
-#else
-    mkdir(directory, 0755);
-#endif
-    char path[8192];
-    snprintf(path, sizeof(path), "%s/graph.bin", directory);
-    FILE *file = fopen(path, "wb");
-    if (!file) return -1;
+    if (graph->node_count > UINT32_MAX || graph->edge_count > UINT32_MAX) return -1;
     uint32_t version = 1;
     uint32_t count = (uint32_t)graph->node_count;
     fwrite(&version, sizeof(version), 1, file);
@@ -266,9 +298,185 @@ int gl_save_graph(const char *repo_root, const gl_graph *graph)
         gl_write_string(file, edge->source);
         gl_write_string(file, edge->target);
     }
-    int failed = ferror(file);
-    if (fclose(file) != 0) failed = 1;
-    return failed ? -1 : 0;
+    return ferror(file) ? -1 : 0;
+}
+
+static void gl_csv_string(FILE *file, const char *text)
+{
+    fputc('"', file);
+    for (const char *p = text; *p; ++p) {
+        if (*p == '"') fputc('"', file);
+        fputc(*p, file);
+    }
+    fputc('"', file);
+}
+
+int gl_export_graph(const gl_graph *graph, const char *format, FILE *output)
+{
+    if (strcmp(format, "json") == 0) return gl_export_json(graph, output);
+    if (strcmp(format, "bin") == 0) return gl_write_graph(graph, output);
+    if (strcmp(format, "csv") == 0) {
+        fputs("record,id,type,name,path,source,target\n", output);
+        for (size_t i = 0; i < graph->node_count; ++i) {
+            const gl_node *n = &graph->nodes[i];
+            fputs("node,", output); gl_csv_string(output, n->id); fputc(',', output);
+            gl_csv_string(output, gl_node_type_name(n->type)); fputc(',', output);
+            gl_csv_string(output, n->name); fputc(',', output);
+            gl_csv_string(output, n->path); fputs(",,\n", output);
+        }
+        for (size_t i = 0; i < graph->edge_count; ++i) {
+            const gl_edge *e = &graph->edges[i];
+            fputs("edge,,", output); gl_csv_string(output, gl_edge_type_name(e->type));
+            fputs(",,,", output); gl_csv_string(output, e->source); fputc(',', output);
+            gl_csv_string(output, e->target); fputc('\n', output);
+        }
+    } else if (strcmp(format, "ndjson") == 0) {
+        for (size_t i = 0; i < graph->node_count; ++i) {
+            const gl_node *n = &graph->nodes[i];
+            fputs("{\"record\":\"node\",\"id\":", output); gl_json_string(output, n->id);
+            fputs(",\"type\":", output); gl_json_string(output, gl_node_type_name(n->type));
+            fputs(",\"name\":", output); gl_json_string(output, n->name);
+            fputs(",\"path\":", output); gl_json_string(output, n->path);
+            fputs("}\n", output);
+        }
+        for (size_t i = 0; i < graph->edge_count; ++i) {
+            const gl_edge *e = &graph->edges[i];
+            fputs("{\"record\":\"edge\",\"type\":", output);
+            gl_json_string(output, gl_edge_type_name(e->type));
+            fputs(",\"source\":", output); gl_json_string(output, e->source);
+            fputs(",\"target\":", output); gl_json_string(output, e->target);
+            fputs("}\n", output);
+        }
+    } else if (strcmp(format, "dot") == 0) {
+        fputs("digraph gitlux {\n", output);
+        for (size_t i = 0; i < graph->node_count; ++i) {
+            const gl_node *n = &graph->nodes[i];
+            fputs("  ", output); gl_json_string(output, n->id);
+            fputs(" [label=", output); gl_json_string(output, n->name);
+            fputs("];\n", output);
+        }
+        for (size_t i = 0; i < graph->edge_count; ++i) {
+            const gl_edge *e = &graph->edges[i];
+            fputs("  ", output); gl_json_string(output, e->source);
+            fputs(" -> ", output); gl_json_string(output, e->target);
+            fputs(" [label=", output); gl_json_string(output, gl_edge_type_name(e->type));
+            fputs("];\n", output);
+        }
+        fputs("}\n", output);
+    } else {
+        return -1;
+    }
+    return ferror(output) ? -1 : 0;
+}
+
+typedef struct {
+    const char *commit;
+    size_t file;
+} gl_change;
+
+static int gl_compare_change(const void *left, const void *right)
+{
+    const gl_change *a = left, *b = right;
+    int order = strcmp(a->commit, b->commit);
+    if (order) return order;
+    return (a->file > b->file) - (a->file < b->file);
+}
+
+int gl_export_heatmap(const gl_graph *graph, const char *format, FILE *output)
+{
+    if (strcmp(format, "csv") != 0 && strcmp(format, "json") != 0) return -1;
+    size_t file_count = 0, change_count = 0;
+    for (size_t i = 0; i < graph->node_count; ++i)
+        if (graph->nodes[i].type == GL_NODE_FILE) ++file_count;
+    for (size_t i = 0; i < graph->edge_count; ++i)
+        if (graph->edges[i].type == GL_EDGE_MODIFIED_BY) ++change_count;
+    if (file_count && file_count > SIZE_MAX / file_count / sizeof(size_t)) return -1;
+    const gl_node **files = calloc(file_count ? file_count : 1, sizeof(*files));
+    gl_change *changes = calloc(change_count ? change_count : 1, sizeof(*changes));
+    size_t *matrix = calloc(file_count ? file_count * file_count : 1, sizeof(*matrix));
+    if (!files || !changes || !matrix) {
+        free(files); free(changes); free(matrix);
+        return -1;
+    }
+    size_t next = 0;
+    for (size_t i = 0; i < graph->node_count; ++i)
+        if (graph->nodes[i].type == GL_NODE_FILE) files[next++] = &graph->nodes[i];
+    next = 0;
+    for (size_t i = 0; i < graph->edge_count; ++i) {
+        const gl_edge *edge = &graph->edges[i];
+        if (edge->type != GL_EDGE_MODIFIED_BY) continue;
+        size_t j = 0;
+        while (j < file_count && strcmp(files[j]->id, edge->source) != 0) ++j;
+        if (j == file_count) {
+            free(files); free(changes); free(matrix);
+            return -1;
+        }
+        changes[next].commit = edge->target;
+        changes[next++].file = j;
+    }
+    qsort(changes, next, sizeof(*changes), gl_compare_change);
+    for (size_t begin = 0; begin < next;) {
+        size_t end = begin + 1;
+        while (end < next && strcmp(changes[begin].commit, changes[end].commit) == 0) ++end;
+        for (size_t i = begin; i < end; ++i)
+            for (size_t j = i + 1; j < end; ++j) {
+                if (changes[i].file == changes[j].file) continue;
+                ++matrix[changes[i].file * file_count + changes[j].file];
+                ++matrix[changes[j].file * file_count + changes[i].file];
+            }
+        begin = end;
+    }
+    if (strcmp(format, "json") == 0) {
+        fputs("{\"files\":[", output);
+        for (size_t i = 0; i < file_count; ++i) {
+            if (i) fputc(',', output);
+            gl_json_string(output, files[i]->name);
+        }
+        fputs("],\"matrix\":[", output);
+        for (size_t i = 0; i < file_count; ++i) {
+            if (i) fputc(',', output);
+            fputc('[', output);
+            for (size_t j = 0; j < file_count; ++j) {
+                if (j) fputc(',', output);
+                fprintf(output, "%zu", matrix[i * file_count + j]);
+            }
+            fputc(']', output);
+        }
+        fputs("]}\n", output);
+    } else {
+        fputs("file", output);
+        for (size_t i = 0; i < file_count; ++i) {
+            fputc(',', output);
+            gl_csv_string(output, files[i]->name);
+        }
+        fputc('\n', output);
+        for (size_t i = 0; i < file_count; ++i) {
+            gl_csv_string(output, files[i]->name);
+            for (size_t j = 0; j < file_count; ++j)
+                fprintf(output, ",%zu", matrix[i * file_count + j]);
+            fputc('\n', output);
+        }
+    }
+    free(files); free(changes); free(matrix);
+    return ferror(output) ? -1 : 0;
+}
+
+int gl_save_graph(const char *repo_root, const gl_graph *graph)
+{
+    char directory[4096];
+    snprintf(directory, sizeof(directory), "%s/.gitlux", repo_root);
+#ifdef _WIN32
+    _mkdir(directory);
+#else
+    mkdir(directory, 0755);
+#endif
+    char path[8192];
+    snprintf(path, sizeof(path), "%s/graph.bin", directory);
+    FILE *file = fopen(path, "wb");
+    if (!file) return -1;
+    int result = gl_write_graph(graph, file);
+    if (fclose(file) != 0) result = -1;
+    return result;
 }
 
 int gl_load_graph(const char *repo_root, gl_graph *graph)
@@ -287,6 +495,7 @@ int gl_load_graph(const char *repo_root, gl_graph *graph)
     for (uint32_t i = 0; i < count; ++i) {
         gl_node_type type;
         if (fread(&type, sizeof(type), 1, file) != 1) goto fail;
+        if (type < GL_NODE_FILE || type > GL_NODE_AUTHOR) goto fail;
         char *id = gl_read_string(file);
         char *name = gl_read_string(file);
         char *path_value = gl_read_string(file);
@@ -294,8 +503,12 @@ int gl_load_graph(const char *repo_root, gl_graph *graph)
             free(id); free(name); free(path_value);
             goto fail;
         }
+        size_t before = graph->node_count;
         const gl_node *node = gl_graph_add_node(graph, type, name, path_value);
-        if (!node) goto fail;
+        if (!node || graph->node_count == before) {
+            free(id); free(name); free(path_value);
+            goto fail;
+        }
         free(graph->nodes[graph->node_count - 1].id);
         graph->nodes[graph->node_count - 1].id = id;
         free(name);
@@ -305,15 +518,17 @@ int gl_load_graph(const char *repo_root, gl_graph *graph)
     for (uint32_t i = 0; i < count; ++i) {
         gl_edge_type type;
         if (fread(&type, sizeof(type), 1, file) != 1) goto fail;
+        if (type < GL_EDGE_DEFINES || type > GL_EDGE_CO_CHANGED_WITH) goto fail;
         char *source = gl_read_string(file);
         char *target = gl_read_string(file);
         if (!source || !target) {
             free(source); free(target);
             goto fail;
         }
-        gl_graph_add_edge(graph, type, source, target);
+        int result = gl_graph_add_edge(graph, type, source, target);
         free(source);
         free(target);
+        if (result != 0) goto fail;
     }
     fclose(file);
     return 0;

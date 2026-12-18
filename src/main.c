@@ -7,6 +7,8 @@
 
 #ifdef _WIN32
 #include <direct.h>
+#include <fcntl.h>
+#include <io.h>
 #define GL_GETCWD _getcwd
 #else
 #include <unistd.h>
@@ -17,12 +19,62 @@ static void print_usage(FILE *output)
 {
     fprintf(output,
         "Usage:\n"
-        "  gitlux build [<repository>]\n"
-        "  gitlux query --node <name> [--repo <repository>] [--format json]\n"
+        "  gitlux build [<repository>] [--parser lexical|tree-sitter]\n"
+        "  gitlux query --node <name> [--repo <repository>] [--format <format>] [--output <file>]\n"
+        "  gitlux export [--repo <repository>] [--format <format>] [--output <file>]\n"
+        "  gitlux heatmap [--repo <repository>] [--format csv|json] [--output <file>]\n"
         "\n"
         "Commands:\n"
         "  build    Index a repository and write .gitlux/graph.bin\n"
-        "  query    Find nodes and print matching graph information\n");
+        "  query    Find nodes and print matching graph information\n"
+        "  export   Export the complete graph (default: JSON to stdout)\n"
+        "  heatmap  Export commit co-change counts as a matrix\n"
+        "  formats: json, ndjson, dot, csv, bin"
+#ifdef GITLUX_DUCKDB
+        ", duckdb, parquet"
+#endif
+        "\n");
+}
+
+static int valid_format(const char *format)
+{
+    return strcmp(format, "json") == 0 || strcmp(format, "ndjson") == 0 ||
+           strcmp(format, "dot") == 0 || strcmp(format, "csv") == 0 ||
+           strcmp(format, "bin") == 0
+#ifdef GITLUX_DUCKDB
+           || strcmp(format, "duckdb") == 0 || strcmp(format, "parquet") == 0
+#endif
+           ;
+}
+
+static int write_output(const gl_graph *graph, const char *format, const char *path,
+                        int heatmap)
+{
+#ifdef GITLUX_DUCKDB
+    if (!heatmap && (strcmp(format, "duckdb") == 0 || strcmp(format, "parquet") == 0))
+        return gl_export_duckdb(graph, format, path);
+#endif
+    FILE *output = stdout;
+    if (path && strcmp(path, "-") != 0) {
+        output = fopen(path, "wb");
+        if (!output) {
+            fprintf(stderr, "gitlux: cannot open output file: %s\n", path);
+            return -1;
+        }
+    }
+#ifdef _WIN32
+    else if (strcmp(format, "bin") == 0 && _setmode(_fileno(stdout), _O_BINARY) == -1) {
+        fprintf(stderr, "gitlux: cannot set binary stdout mode\n");
+        return -1;
+    }
+#endif
+    int result = heatmap ? gl_export_heatmap(graph, format, output) :
+                           gl_export_graph(graph, format, output);
+    if (output != stdout) {
+        if (fclose(output) != 0) result = -1;
+    } else if (fflush(output) != 0) result = -1;
+    if (result != 0) fprintf(stderr, "gitlux: failed to write %s output\n", format);
+    return result;
 }
 
 static int contains_ignore_case(const char *text, const char *needle)
@@ -43,7 +95,17 @@ static int contains_ignore_case(const char *text, const char *needle)
 
 static int build_command(int argc, char **argv)
 {
-    const char *input = argc >= 3 ? argv[2] : ".";
+    const char *input = NULL, *parser = "lexical";
+    for (int i = 2; i < argc; ++i) {
+        if (strcmp(argv[i], "--parser") == 0 && i + 1 < argc) parser = argv[++i];
+        else if (argv[i][0] != '-' && !input) input = argv[i];
+        else {
+            fprintf(stderr, "gitlux: unknown build option: %s\n", argv[i]);
+            return 1;
+        }
+    }
+    if (!input) input = ".";
+    if (gl_select_parser(parser) != 0) return 1;
     char root[4096];
     printf("Resolving repository: %s\n", input);
     if (gl_find_repository(input, root, sizeof(root)) != 0) {
@@ -58,6 +120,9 @@ static int build_command(int argc, char **argv)
         return 1;
     }
     int result = gl_save_graph(root, &graph);
+    if (result == 0 && gl_save_history_state(root) != 0) {
+        fprintf(stderr, "gitlux: warning: could not save incremental history state\n");
+    }
     if (result == 0) {
         size_t file_count = 0, dir_count = 0, symbol_count = 0;
         size_t commit_count = 0, author_count = 0;
@@ -90,19 +155,21 @@ static int query_command(int argc, char **argv)
 {
     const char *name = NULL;
     const char *repo = ".";
-    int json = 0;
+    const char *format = NULL;
+    const char *output_path = NULL;
     for (int i = 2; i < argc; ++i) {
         if (strcmp(argv[i], "--node") == 0 && i + 1 < argc) {
             name = argv[++i];
         } else if (strcmp(argv[i], "--repo") == 0 && i + 1 < argc) {
             repo = argv[++i];
         } else if (strcmp(argv[i], "--format") == 0 && i + 1 < argc) {
-            ++i;
-            if (strcmp(argv[i], "json") == 0) json = 1;
-            else {
-                fprintf(stderr, "gitlux: unsupported format: %s\n", argv[i]);
+            format = argv[++i];
+            if (!valid_format(format)) {
+                fprintf(stderr, "gitlux: unsupported format: %s\n", format);
                 return 1;
             }
+        } else if (strcmp(argv[i], "--output") == 0 && i + 1 < argc) {
+            output_path = argv[++i];
         } else {
             fprintf(stderr, "gitlux: unknown query option: %s\n", argv[i]);
             return 1;
@@ -122,7 +189,12 @@ static int query_command(int argc, char **argv)
         fprintf(stderr, "gitlux: graph not found; run 'gitlux build %s'\n", root);
         return 1;
     }
-    if (json) {
+    if (!format && output_path) {
+        fprintf(stderr, "gitlux: --output requires --format\n");
+        gl_graph_free(&graph);
+        return 1;
+    }
+    if (format) {
         gl_graph matches;
         gl_graph_init(&matches);
         int found = 0;
@@ -130,14 +202,34 @@ static int query_command(int argc, char **argv)
             const gl_node *node = &graph.nodes[i];
             if (contains_ignore_case(node->name, name) ||
                 (node->path && contains_ignore_case(node->path, name))) {
-                gl_graph_add_node(&matches, node->type, node->name, node->path);
+                if (!gl_graph_add_node(&matches, node->type, node->name, node->path)) {
+                    fprintf(stderr, "gitlux: cannot allocate query result\n");
+                    gl_graph_free(&matches);
+                    gl_graph_free(&graph);
+                    return 1;
+                }
                 found = 1;
             }
         }
-        gl_export_json(&matches, stdout);
+        for (size_t i = 0; i < graph.edge_count; ++i) {
+            const gl_edge *edge = &graph.edges[i];
+            int source = 0, target = 0;
+            for (size_t j = 0; j < matches.node_count; ++j) {
+                source |= strcmp(matches.nodes[j].id, edge->source) == 0;
+                target |= strcmp(matches.nodes[j].id, edge->target) == 0;
+            }
+            if (source && target &&
+                gl_graph_add_edge(&matches, edge->type, edge->source, edge->target) != 0) {
+                fprintf(stderr, "gitlux: cannot allocate query edges\n");
+                gl_graph_free(&matches);
+                gl_graph_free(&graph);
+                return 1;
+            }
+        }
+        int result = write_output(&matches, format, output_path, 0);
         gl_graph_free(&matches);
         gl_graph_free(&graph);
-        return found ? 0 : 1;
+        return found && result == 0 ? 0 : 1;
     } else {
         int found = 0;
         for (size_t i = 0; i < graph.node_count; ++i) {
@@ -159,6 +251,39 @@ static int query_command(int argc, char **argv)
     return 0;
 }
 
+static int export_command(int argc, char **argv)
+{
+    int heatmap = strcmp(argv[1], "heatmap") == 0;
+    const char *repo = ".", *format = heatmap ? "csv" : "json", *output = NULL;
+    for (int i = 2; i < argc; ++i) {
+        if (strcmp(argv[i], "--repo") == 0 && i + 1 < argc) repo = argv[++i];
+        else if (strcmp(argv[i], "--format") == 0 && i + 1 < argc) format = argv[++i];
+        else if (strcmp(argv[i], "--output") == 0 && i + 1 < argc) output = argv[++i];
+        else {
+            fprintf(stderr, "gitlux: unknown export option: %s\n", argv[i]);
+            return 1;
+        }
+    }
+    if ((!heatmap && !valid_format(format)) ||
+        (heatmap && strcmp(format, "csv") != 0 && strcmp(format, "json") != 0)) {
+        fprintf(stderr, "gitlux: unsupported format: %s\n", format);
+        return 1;
+    }
+    char root[4096];
+    if (gl_find_repository(repo, root, sizeof(root)) != 0) {
+        fprintf(stderr, "gitlux: not a Git repository: %s\n", repo);
+        return 1;
+    }
+    gl_graph graph;
+    if (gl_load_graph(root, &graph) != 0) {
+        fprintf(stderr, "gitlux: graph not found or invalid; run 'gitlux build %s'\n", root);
+        return 1;
+    }
+    int result = write_output(&graph, format, output, heatmap);
+    gl_graph_free(&graph);
+    return result == 0 ? 0 : 1;
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 2) {
@@ -167,6 +292,8 @@ int main(int argc, char **argv)
     }
     if (strcmp(argv[1], "build") == 0) return build_command(argc, argv);
     if (strcmp(argv[1], "query") == 0) return query_command(argc, argv);
+    if (strcmp(argv[1], "export") == 0) return export_command(argc, argv);
+    if (strcmp(argv[1], "heatmap") == 0) return export_command(argc, argv);
     if (strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0 ||
         strcmp(argv[1], "help") == 0) {
         print_usage(stdout);

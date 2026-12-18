@@ -1,468 +1,311 @@
 #include "gitlux.h"
 
-#include <zlib.h>
-#include <ctype.h>
+#include <git2.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <stdint.h>
 
 #ifdef _WIN32
-#include <direct.h>
-#include <sys/stat.h>
-#define GL_STAT _stat
-#else
-#include <sys/stat.h>
-#include <unistd.h>
-#define GL_STAT stat
+#include <windows.h>
 #endif
 
-static int gl_is_directory(const char *path)
+static void report_git_error(const char *action)
 {
-    struct GL_STAT info;
-    return GL_STAT(path, &info) == 0 && (info.st_mode & _S_IFDIR);
-}
-
-static char *gl_join(const char *left, const char *right)
-{
-    size_t a = strlen(left), b = strlen(right);
-    int slash = a && left[a - 1] != '/' && left[a - 1] != '\\';
-    char *result = (char *)malloc(a + b + 3);
-    if (!result) return NULL;
-    if (slash) snprintf(result, a + b + 3, "%s/%s", left, right);
-    else snprintf(result, a + b + 3, "%s%s", left, right);
-    return result;
+    const git_error *error = git_error_last();
+    fprintf(stderr, "gitlux: %s: %s\n", action,
+            error && error->message ? error->message : "unknown Git error");
 }
 
 int gl_find_repository(const char *path, char *root, size_t root_size)
 {
-#ifdef _WIN32
-    char *candidate = _fullpath(NULL, path, 0);
-#else
-    char *candidate = realpath(path, NULL);
-#endif
-    if (!candidate) return -1;
-    char *cursor = candidate;
-    for (;;) {
-        char *git_dir = gl_join(cursor, ".git");
-        if (git_dir && gl_is_directory(git_dir)) {
-            snprintf(root, root_size, "%s", cursor);
-            free(git_dir);
-            free(candidate);
-            return 0;
-        }
-        free(git_dir);
-        char *slash = strrchr(cursor, '/');
-#ifdef _WIN32
-        char *backslash = strrchr(cursor, '\\');
-        if (backslash && (!slash || backslash > slash)) slash = backslash;
-#endif
-        if (!slash) break;
-        if (slash == cursor) {
-            cursor[1] = '\0';
-        } else {
-            *slash = '\0';
-        }
-    }
-    free(candidate);
-    return -1;
-}
-
-static void sha_to_hex(const unsigned char sha[20], char hex[41])
-{
-    static const char digits[] = "0123456789abcdef";
-    for (int i = 0; i < 20; ++i) {
-        hex[i * 2] = digits[sha[i] >> 4];
-        hex[i * 2 + 1] = digits[sha[i] & 15];
-    }
-    hex[40] = '\0';
-}
-
-static int read_loose_object(const char *git_dir, const char *sha,
-                             char **type_out, char **data_out, size_t *size_out)
-{
-    if (!sha || strlen(sha) < 40) return -1;
-    char *objects = gl_join(git_dir, "objects");
-    char prefix[3] = {sha[0], sha[1], '\0'};
-    char *directory = gl_join(objects, prefix);
-    char *path = gl_join(directory, sha + 2);
-    free(objects); free(directory);
-
-    FILE *file = fopen(path, "rb");
-    free(path);
-    if (!file) return -1;
-    fseek(file, 0, SEEK_END);
-    long compressed_size = ftell(file);
-    rewind(file);
-    unsigned char *compressed = (unsigned char *)malloc(compressed_size > 0 ? (size_t)compressed_size : 1);
-    if (!compressed || fread(compressed, 1, (size_t)compressed_size, file) != (size_t)compressed_size) {
-        free(compressed); fclose(file); return -1;
-    }
-    fclose(file);
-
-    size_t capacity = 65536;
-    unsigned char *output = (unsigned char *)malloc(capacity);
-    z_stream stream;
-    memset(&stream, 0, sizeof(stream));
-    stream.next_in = compressed;
-    stream.avail_in = (uInt)compressed_size;
-    stream.next_out = output;
-    stream.avail_out = (uInt)capacity;
-    if (inflateInit(&stream) != Z_OK) {
-        free(compressed); free(output); return -1;
-    }
-    int result;
-    for (;;) {
-        result = inflate(&stream, Z_NO_FLUSH);
-        if (result == Z_STREAM_END) break;
-        if (result != Z_OK) break;
-        if (stream.avail_out == 0) {
-            size_t used = capacity;
-            capacity *= 2;
-            unsigned char *larger = (unsigned char *)realloc(output, capacity);
-            if (!larger) { result = Z_MEM_ERROR; break; }
-            output = larger;
-            stream.next_out = output + used;
-            stream.avail_out = (uInt)(capacity - used);
-        }
-    }
-    inflateEnd(&stream);
-    free(compressed);
-    if (result != Z_STREAM_END) { free(output); return -1; }
-
-    size_t body_size = stream.total_out;
-    char *header_end = (char *)memchr(output, '\0', body_size);
-    if (!header_end) { free(output); return -1; }
-    size_t header_size = (size_t)(header_end - (char *)output);
-    char *header = (char *)malloc(header_size + 1);
-    if (!header) { free(output); return -1; }
-    memcpy(header, output, header_size);
-    header[header_size] = '\0';
-    char *space = strchr(header, ' ');
-    if (space) *space = '\0';
-
-    char *body = (char *)malloc(body_size - (header_size + 1) + 1);
-    if (!body) { free(header); free(output); return -1; }
-    size_t body_length = body_size - (header_size + 1);
-    memcpy(body, output + header_size + 1, body_length);
-    body[body_length] = '\0';
-    free(output);
-    *type_out = header;
-    *data_out = body;
-    *size_out = body_length;
-    return 0;
-}
-
-static char *read_text_file(const char *path)
-{
-    FILE *file = fopen(path, "rb");
-    if (!file) return NULL;
-    fseek(file, 0, SEEK_END);
-    long length = ftell(file);
-    rewind(file);
-    char *text = (char *)malloc((length > 0 ? (size_t)length : 1) + 1);
-    if (!text) { fclose(file); return NULL; }
-    size_t read = fread(text, 1, length > 0 ? (size_t)length : 1, file);
-    fclose(file);
-    text[read] = '\0';
-    return text;
-}
-
-static char *read_head(const char *git_dir)
-{
-    char *path = gl_join(git_dir, "HEAD");
-    char *text = read_text_file(path);
-    free(path);
-    if (!text) return NULL;
-    char *line = strtok(text, "\r\n");
-    if (!line) { free(text); return NULL; }
-    if (strncmp(line, "ref: ", 5) == 0) {
-        char *ref = gl_join(git_dir, line + 5);
-        char *hash = read_text_file(ref);
-        free(ref);
-        free(text);
-        if (!hash) {
-            fprintf(stderr, "gitlux: warning: cannot read HEAD reference (it may be unborn or packed)\n");
-            return NULL;
-        }
-        char *hash_trim = strtok(hash, "\r\n");
-        if (!hash_trim) { free(hash); return NULL; }
-        char *result = gl_strdup(hash_trim);
-        free(hash);
-        return result;
-    }
-    char *result = gl_strdup(line);
-    free(text);
+    git_repository *repo = NULL;
+    const char *workdir;
+    int result = -1;
+    if (git_libgit2_init() < 0) return -1;
+    if (git_repository_open_ext(&repo, path, 0, NULL) != 0) goto done;
+    workdir = git_repository_workdir(repo);
+    if (!workdir || strlen(workdir) >= root_size) goto done;
+    memcpy(root, workdir, strlen(workdir) + 1);
+    result = 0;
+done:
+    git_repository_free(repo);
+    git_libgit2_shutdown();
     return result;
 }
 
-static void add_directory_nodes(gl_graph *graph, const char *repo_root,
-                                const char *relative_path)
+static int add_file(gl_graph *graph, const char *root, const char *path)
 {
-    char copy[4096];
-    char *last_slash = strrchr(relative_path, '/');
-    if (!last_slash) return;
-    size_t length = (size_t)(last_slash - relative_path);
-    if (length >= sizeof(copy)) length = sizeof(copy) - 1;
-    memcpy(copy, relative_path, length);
-    copy[length] = '\0';
-    const gl_node *root = gl_graph_add_node(graph, GL_NODE_DIR, repo_root, "");
-    if (!root) return;
-    const char *root_id = root->id;
+    const gl_node *node = gl_graph_add_node(graph, GL_NODE_DIR, root, "");
+    if (!node) return -1;
+    const char *parent_id = node->id;
+    char *copy = gl_strdup(path);
+    if (!copy) return -1;
     for (char *p = copy; *p; ++p) {
-        if (*p == '\\') *p = '/';
-    }
-    char *cursor = copy;
-    char previous[4096] = "";
-    for (char *p = copy; ; ++p) {
-        if (*p == '/' || *p == '\0') {
-            char saved = *p;
-            *p = '\0';
-            if (*cursor) {
-                char name[4096];
-                snprintf(name, sizeof(name), "%s%s%s",
-                         previous[0] ? previous : "", previous[0] ? "/" : "", cursor);
-                const gl_node *dir = gl_graph_add_node(graph, GL_NODE_DIR, name, name);
-                if (!dir) return;
-                gl_graph_add_edge(graph, GL_EDGE_CONTAINS, root_id, dir->id);
-                snprintf(previous, sizeof(previous), "%s", name);
-            }
-            *p = saved;
-            if (!saved) break;
-            cursor = p + 1;
+        if (*p != '/') continue;
+        *p = '\0';
+        node = gl_graph_add_node(graph, GL_NODE_DIR, copy, copy);
+        if (!node || gl_graph_add_edge(graph, GL_EDGE_CONTAINS, parent_id, node->id) != 0) {
+            free(copy);
+            return -1;
         }
+        parent_id = node->id;
+        *p = '/';
     }
+    node = gl_graph_add_node(graph, GL_NODE_FILE, path, path);
+    int result = !node ? -1 : gl_graph_add_edge(graph, GL_EDGE_CONTAINS, parent_id, node->id);
+    free(copy);
+    return result;
 }
 
-static int parse_index(const char *git_dir, gl_graph *graph, const char *repo_root)
+static int index_files(git_repository *repo, const char *root, gl_graph *graph)
 {
-    char *path = gl_join(git_dir, "index");
-    FILE *file = fopen(path, "rb");
-    free(path);
-    if (!file) return -1;
-    unsigned char header[12];
-    if (fread(header, 1, sizeof(header), file) != sizeof(header) ||
-        memcmp(header, "DIRC", 4) != 0) {
-        fclose(file);
+    git_index *index = NULL;
+    int result = -1;
+    if (git_repository_index(&index, repo) != 0) {
+        report_git_error("cannot read Git index");
         return -1;
     }
-    uint32_t count, version;
-    memcpy(&version, header + 4, 4);
-    memcpy(&count, header + 8, 4);
-#ifdef _WIN32
-    count = _byteswap_ulong(count);
-    version = _byteswap_ulong(version);
-#else
-    count = __builtin_bswap32(count);
-    version = __builtin_bswap32(version);
-#endif
-    if (version != 2 && version != 3) {
-        fprintf(stderr, "gitlux: unsupported Git index version %u\n", version);
-        fclose(file);
-        return -1;
-    }
-
-    for (uint32_t i = 0; i < count; ++i) {
-        long entry_start = ftell(file);
-        unsigned char entry[62];
-        if (fread(entry, 1, sizeof(entry), file) != sizeof(entry)) goto invalid_index;
-        unsigned short flags;
-        memcpy(&flags, entry + 60, 2);
-#ifdef _WIN32
-        flags = _byteswap_ushort(flags);
-#else
-        flags = (unsigned short)__builtin_bswap16(flags);
-#endif
-        if (flags & 0x4000) {
-            unsigned char extended[2];
-            if (version < 3 || fread(extended, 1, sizeof(extended), file) != sizeof(extended))
-                goto invalid_index;
+    for (size_t i = 0; i < git_index_entrycount(index); ++i) {
+        const git_index_entry *entry = git_index_get_byindex(index, i);
+        if (!entry || git_index_entry_stage(entry) != 0) {
+            fprintf(stderr, "gitlux: cannot index unmerged entries\n");
+            goto done;
         }
-        size_t name_length = flags & 0x0fff;
-        char name[4096];
-        size_t length = 0;
-        int ch;
-        while ((ch = fgetc(file)) != EOF && ch != '\0') {
-            if (length + 1 >= sizeof(name)) goto invalid_index;
-            name[length++] = (char)ch;
+        if (entry->mode == GIT_FILEMODE_COMMIT) {
+            fprintf(stderr, "gitlux: warning: skipping submodule %s\n", entry->path);
+            continue;
         }
-        if (ch != '\0' || length == 0 || (name_length < 0x0fff && length != name_length))
-            goto invalid_index;
-        name[length] = '\0';
-        for (char *p = name; *p; ++p) if (*p == '\\') *p = '/';
-        if (!gl_graph_add_node(graph, GL_NODE_FILE, name, name)) goto invalid_index;
-        add_directory_nodes(graph, repo_root, name);
-        if (gl_extract_source(repo_root, name, graph) != 0)
-            fprintf(stderr, "gitlux: warning: could not read tracked file %s\n", name);
-
-        long entry_end = ftell(file);
-        long entry_length = entry_end - entry_start;
-        long next = entry_start + ((entry_length + 7) & ~7);
-        if (fseek(file, next, SEEK_SET) != 0) goto invalid_index;
+        if (add_file(graph, root, entry->path) != 0) goto done;
+        if (gl_extract_source(root, entry->path, graph) != 0) {
+            fprintf(stderr, "gitlux: warning: could not read tracked file %s\n", entry->path);
+        }
     }
-    fclose(file);
+    result = 0;
+done:
+    git_index_free(index);
+    return result;
+}
+
+static int add_commit(git_repository *repo, const char *root, gl_graph *graph,
+                      const git_oid *oid)
+{
+    git_commit *commit = NULL, *parent = NULL;
+    git_tree *tree = NULL, *old_tree = NULL;
+    git_diff *diff = NULL;
+    char oid_text[GIT_OID_HEXSZ + 1];
+    char **changed = NULL;
+    size_t count = 0;
+    int result = -1;
+    if (git_commit_lookup(&commit, repo, oid) != 0 ||
+        git_commit_tree(&tree, commit) != 0) goto done;
+    if (git_commit_parentcount(commit) > 0) {
+        if (git_commit_parent(&parent, commit, 0) != 0 ||
+            git_commit_tree(&old_tree, parent) != 0) goto done;
+    }
+    if (git_diff_tree_to_tree(&diff, repo, old_tree, tree, NULL) != 0) goto done;
+    const git_signature *author = git_commit_author(commit);
+    const char *name = author && author->name ? author->name : "";
+    const char *email = author && author->email ? author->email : "";
+    size_t author_size = strlen(name) + strlen(email) + 4;
+    char *author_text = malloc(author_size);
+    if (!author_text) goto done;
+    snprintf(author_text, author_size, "%s <%s>", name, email);
+    const gl_node *author_node = gl_graph_add_node(graph, GL_NODE_AUTHOR, author_text, "");
+    free(author_text);
+    if (!author_node) goto done;
+    const char *author_id = author_node->id;
+    git_oid_tostr(oid_text, sizeof(oid_text), oid);
+    const gl_node *commit_node = gl_graph_add_node(graph, GL_NODE_COMMIT, oid_text, "");
+    if (!commit_node) goto done;
+    const char *commit_id = commit_node->id;
+    if (gl_graph_add_edge(graph, GL_EDGE_CONTAINS, author_id, commit_id) != 0) goto done;
+    printf("  [git] commit %.12s\n", oid_text);
+    size_t deltas = git_diff_num_deltas(diff);
+    if (deltas) {
+        changed = calloc(deltas, sizeof(*changed));
+        if (!changed) goto done;
+    }
+    for (size_t i = 0; i < deltas; ++i) {
+        const git_diff_delta *delta = git_diff_get_delta(diff, i);
+        const char *path = delta->status == GIT_DELTA_DELETED ?
+            delta->old_file.path : delta->new_file.path;
+        if (!path || add_file(graph, root, path) != 0) goto done;
+        const gl_node *file = gl_graph_find_node(graph, GL_NODE_FILE, path);
+        if (!file || gl_graph_add_edge(graph, GL_EDGE_MODIFIED_BY, file->id, commit_id) != 0)
+            goto done;
+        changed[count++] = file->id;
+    }
+    for (size_t i = 0; i < count; ++i)
+        for (size_t j = i + 1; j < count; ++j)
+            if (gl_graph_add_edge(graph, GL_EDGE_CO_CHANGED_WITH, changed[i], changed[j]) != 0)
+                goto done;
+    result = 0;
+done:
+    if (result != 0) report_git_error("cannot index commit");
+    free(changed);
+    git_diff_free(diff);
+    git_tree_free(old_tree);
+    git_tree_free(tree);
+    git_commit_free(parent);
+    git_commit_free(commit);
+    return result;
+}
+
+static int walk_commits(git_repository *repo, const char *root, gl_graph *graph,
+                        const git_oid *hide)
+{
+    git_revwalk *walk = NULL;
+    git_oid oid;
+    int status, result = -1;
+    if (git_revwalk_new(&walk, repo) != 0) goto done;
+    git_revwalk_sorting(walk, GIT_SORT_TOPOLOGICAL | GIT_SORT_TIME);
+    status = git_revwalk_push_head(walk);
+    if (status == GIT_EUNBORNBRANCH || status == GIT_ENOTFOUND) {
+        result = 0;
+        goto done;
+    }
+    if (status != 0) goto done;
+    if (hide && git_revwalk_hide(walk, hide) != 0) goto done;
+    while ((status = git_revwalk_next(&oid, walk)) == 0) {
+        if (add_commit(repo, root, graph, &oid) != 0) goto done;
+    }
+    if (status == GIT_ITEROVER) result = 0;
+done:
+    if (result != 0) report_git_error("cannot walk Git history");
+    git_revwalk_free(walk);
+    return result;
+}
+
+static const gl_node *find_id(const gl_graph *graph, const char *id)
+{
+    for (size_t i = 0; i < graph->node_count; ++i)
+        if (strcmp(graph->nodes[i].id, id) == 0) return &graph->nodes[i];
+    return NULL;
+}
+
+static int copy_history(const gl_graph *old, const char *root, gl_graph *graph)
+{
+    for (size_t i = 0; i < old->node_count; ++i) {
+        const gl_node *node = &old->nodes[i];
+        if ((node->type == GL_NODE_AUTHOR || node->type == GL_NODE_COMMIT) &&
+            !gl_graph_add_node(graph, node->type, node->name, node->path)) return -1;
+    }
+    for (size_t i = 0; i < old->edge_count; ++i) {
+        const gl_edge *edge = &old->edges[i];
+        if (edge->type != GL_EDGE_MODIFIED_BY) continue;
+        const gl_node *file = find_id(old, edge->source);
+        const gl_node *commit = find_id(old, edge->target);
+        if (!file || file->type != GL_NODE_FILE || !commit || commit->type != GL_NODE_COMMIT ||
+            add_file(graph, root, file->name) != 0 ||
+            gl_graph_add_edge(graph, edge->type, edge->source, edge->target) != 0)
+            return -1;
+    }
+    for (size_t i = 0; i < old->edge_count; ++i) {
+        const gl_edge *edge = &old->edges[i];
+        const gl_node *source = find_id(old, edge->source);
+        const gl_node *target = find_id(old, edge->target);
+        if (!source || !target) return -1;
+        if ((edge->type == GL_EDGE_CONTAINS && source->type == GL_NODE_AUTHOR &&
+             target->type == GL_NODE_COMMIT) || edge->type == GL_EDGE_CO_CHANGED_WITH) {
+            if (gl_graph_add_edge(graph, edge->type, edge->source, edge->target) != 0)
+                return -1;
+        }
+    }
     return 0;
-invalid_index:
-    fprintf(stderr, "gitlux: invalid or unreadable Git index entry\n");
-    fclose(file);
-    return -1;
 }
 
-typedef struct {
-    char paths[256][4096];
-    size_t count;
-} gl_path_list;
-
-static void parse_tree(const char *git_dir, const char *sha,
-                       const char *prefix, gl_graph *graph,
-                       gl_path_list *paths, int *warned_missing_tree);
-
-static void parse_tree(const char *git_dir, const char *sha,
-                       const char *prefix, gl_graph *graph,
-                       gl_path_list *paths, int *warned_missing_tree)
+static int load_history_state(git_repository *repo, const char *root,
+                              gl_graph *graph, git_oid *previous)
 {
-    char *type = NULL, *data = NULL;
-    size_t size = 0;
-    if (read_loose_object(git_dir, sha, &type, &data, &size) != 0 ||
-        strcmp(type, "tree") != 0) {
-        if (!*warned_missing_tree) {
-            fprintf(stderr, "gitlux: warning: cannot read tree %.40s; history is incomplete (packed objects are not supported)\n", sha);
-            *warned_missing_tree = 1;
-        }
-        free(type); free(data); return;
-    }
-    size_t pos = 0;
-    while (pos < size) {
-        char *space = (char *)memchr(data + pos, ' ', size - pos);
-        if (!space) break;
-        *space = '\0';
-        char *mode = data + pos;
-        char *name = space + 1;
-        char *nul = (char *)memchr(name, '\0', size - (size_t)(name - data));
-        if (!nul || (size_t)(nul - data) + 21 > size) break;
-        char hex[41];
-        sha_to_hex((const unsigned char *)(nul + 1), hex);
-        char relative[4096];
-        if (prefix[0]) snprintf(relative, sizeof(relative), "%s/%s", prefix, name);
-        else snprintf(relative, sizeof(relative), "%s", name);
-        if (mode[0] == '4') {
-            parse_tree(git_dir, hex, relative, graph, paths, warned_missing_tree);
-        } else if (paths->count < 256) {
-            snprintf(paths->paths[paths->count++], 4096, "%s", relative);
-        } else if (paths->count == 256) {
-            fprintf(stderr, "gitlux: warning: commit tree exceeds 256 files; history edges are incomplete\n");
-            paths->count++;
-        }
-        pos = (size_t)(nul - data) + 21;
-    }
-    free(type);
-    free(data);
+    char state_path[8192], graph_path[8192], head_text[41], hash_text[41], magic[32];
+    git_oid expected, actual, head;
+    if (snprintf(state_path, sizeof(state_path), "%s/.gitlux/history", root) >= (int)sizeof(state_path) ||
+        snprintf(graph_path, sizeof(graph_path), "%s/.gitlux/graph.bin", root) >= (int)sizeof(graph_path))
+        return 0;
+    FILE *state = fopen(state_path, "rb");
+    if (!state) return 0;
+    int fields = fscanf(state, "%31s %40s %40s", magic, head_text, hash_text);
+    fclose(state);
+    if (fields != 3 || strcmp(magic, "gitlux-history-v1") != 0 ||
+        git_oid_fromstr(previous, head_text) != 0 || git_oid_fromstr(&expected, hash_text) != 0 ||
+        git_odb_hashfile(&actual, graph_path, GIT_OBJECT_BLOB) != 0 ||
+        !git_oid_equal(&expected, &actual) ||
+        git_reference_name_to_id(&head, repo, "HEAD") != 0)
+        return 0;
+    int descendant = git_oid_equal(&head, previous) ? 1 :
+        git_graph_descendant_of(repo, &head, previous);
+    if (descendant != 1) return 0;
+    gl_graph old;
+    if (gl_load_graph(root, &old) != 0) return 0;
+    int result = copy_history(&old, root, graph);
+    gl_graph_free(&old);
+    return result == 0 ? 1 : -1;
 }
 
-static void walk_commits(const char *git_dir, gl_graph *graph)
+int gl_save_history_state(const char *root)
 {
-    char *head = read_head(git_dir);
-    if (!head) return;
-    char current[41];
-    snprintf(current, sizeof(current), "%s", head);
-    free(head);
-    int visited_count = 0;
-    int warned_missing_tree = 0;
-    while (current[0] && visited_count++ < 100) {
-        char *type = NULL, *data = NULL;
-        size_t size = 0;
-        if (read_loose_object(git_dir, current, &type, &data, &size) != 0) {
-            fprintf(stderr, "gitlux: warning: cannot read commit %.40s (packed objects are not supported)\n", current);
-            break;
-        }
-        if (strcmp(type, "commit") != 0) { free(type); free(data); break; }
-        char *tree_line = strstr(data, "\ntree ");
-        if (data && strncmp(data, "tree ", 5) == 0) tree_line = data;
-        char tree_sha[41] = "";
-        if (tree_line) {
-            char *start = tree_line == data ? tree_line + 5 : tree_line + 6;
-            snprintf(tree_sha, sizeof(tree_sha), "%.*s", 40, start);
-        }
-        char author_name[256] = "unknown";
-        char *author_line = strstr(data, "\nauthor ");
-        if (author_line) {
-            char *start = author_line + 8;
-            char *email = strchr(start, '<');
-            if (email) {
-                char *end = strrchr(start, '>');
-                if (end) {
-                    size_t length = (size_t)(email - start);
-                    while (length && isspace((unsigned char)start[length - 1])) length--;
-                    if (length >= sizeof(author_name)) length = sizeof(author_name) - 1;
-                    memcpy(author_name, start, length);
-                    author_name[length] = '\0';
-                }
-            }
-        }
-        const gl_node *author = gl_graph_add_node(graph, GL_NODE_AUTHOR, author_name, "");
-        if (!author) {
-            fprintf(stderr, "gitlux: failed to add author to graph\n");
-            free(type); free(data); return;
-        }
-        const char *author_id = author->id;
-        const gl_node *commit = gl_graph_add_node(graph, GL_NODE_COMMIT, current, "");
-        if (!commit) {
-            fprintf(stderr, "gitlux: failed to add commit to graph\n");
-            free(type); free(data); return;
-        }
-        const char *commit_id = commit->id;
-        printf("  [git] commit %.*s\n", 12, current);
-        gl_graph_add_edge(graph, GL_EDGE_CONTAINS, author_id, commit_id);
-
-        gl_path_list *paths = calloc(1, sizeof(*paths));
-        if (!paths) {
-            fprintf(stderr, "gitlux: failed to allocate commit paths\n");
-            free(type); free(data); return;
-        }
-        if (tree_sha[0]) parse_tree(git_dir, tree_sha, "", graph, paths, &warned_missing_tree);
-        if (paths->count > 256) paths->count = 256;
-        for (size_t i = 0; i < paths->count; ++i) {
-            const gl_node *file = gl_graph_add_node(graph, GL_NODE_FILE,
-                                                    paths->paths[i], paths->paths[i]);
-            if (file) gl_graph_add_edge(graph, GL_EDGE_MODIFIED_BY, file->id, commit_id);
-        }
-        for (size_t i = 0; i < paths->count; ++i) {
-            const gl_node *a = gl_graph_add_node(graph, GL_NODE_FILE,
-                                                 paths->paths[i], paths->paths[i]);
-            if (!a) continue;
-            const char *a_id = a->id;
-            for (size_t j = i + 1; j < paths->count; ++j) {
-                const gl_node *b = gl_graph_add_node(graph, GL_NODE_FILE,
-                                                     paths->paths[j], paths->paths[j]);
-                if (b) gl_graph_add_edge(graph, GL_EDGE_CO_CHANGED_WITH, a_id, b->id);
-            }
-        }
-        free(paths);
-
-        char next[41] = "";
-        char *parent = strstr(data, "\nparent ");
-        if (parent) snprintf(next, sizeof(next), "%.*s", 40, parent + 8);
-        free(type);
-        free(data);
-        snprintf(current, sizeof(current), "%s", next);
-    }
+    char state_path[8192], temp_path[8192], graph_path[8192];
+    git_repository *repo = NULL;
+    git_oid head, hash;
+    int result = -1;
+    if (snprintf(state_path, sizeof(state_path), "%s/.gitlux/history", root) >= (int)sizeof(state_path) ||
+        snprintf(temp_path, sizeof(temp_path), "%s/.gitlux/history.tmp", root) >= (int)sizeof(temp_path) ||
+        snprintf(graph_path, sizeof(graph_path), "%s/.gitlux/graph.bin", root) >= (int)sizeof(graph_path))
+        return -1;
+    if (git_libgit2_init() < 0) return -1;
+    if (git_repository_open(&repo, root) != 0 ||
+        git_reference_name_to_id(&head, repo, "HEAD") != 0 ||
+        git_odb_hashfile(&hash, graph_path, GIT_OBJECT_BLOB) != 0) goto done;
+    char head_text[41], hash_text[41];
+    git_oid_tostr(head_text, sizeof(head_text), &head);
+    git_oid_tostr(hash_text, sizeof(hash_text), &hash);
+    FILE *state = fopen(temp_path, "wb");
+    if (!state) goto done;
+    int failed = fprintf(state, "gitlux-history-v1\n%s\n%s\n", head_text, hash_text) < 0;
+    if (fclose(state) != 0) failed = 1;
+    if (failed) goto done;
+#ifdef _WIN32
+    if (!MoveFileExA(temp_path, state_path, MOVEFILE_REPLACE_EXISTING)) goto done;
+#else
+    if (rename(temp_path, state_path) != 0) goto done;
+#endif
+    result = 0;
+done:
+    git_repository_free(repo);
+    git_libgit2_shutdown();
+    return result;
 }
 
 int gl_build_repository(const char *repo_root, gl_graph *graph)
 {
+    git_repository *repo = NULL;
+    int result = -1;
     gl_graph_init(graph);
-    const gl_node *root = gl_graph_add_node(graph, GL_NODE_DIR, repo_root, "");
-    (void)root;
-    printf("  Reading Git index and repository files...\n");
-    char *git_dir = gl_join(repo_root, ".git");
-    if (!git_dir) return -1;
-    if (parse_index(git_dir, graph, repo_root) != 0) {
-        fprintf(stderr, "gitlux: failed to read Git index in %s\n", git_dir);
-        free(git_dir);
-        gl_graph_free(graph);
-        return -1;
+    if (git_libgit2_init() < 0) return -1;
+    if (git_repository_open(&repo, repo_root) != 0) {
+        report_git_error("cannot open repository");
+        goto done;
     }
-    walk_commits(git_dir, graph);
-    free(git_dir);
-    return 0;
+    printf("  Reading Git index and repository files...\n");
+    if (index_files(repo, repo_root, graph) != 0) goto done;
+#ifdef GITLUX_TREE_SITTER
+    if (gl_resolve_tree_sitter_calls(graph) != 0) goto done;
+#endif
+    git_oid previous;
+    int cached = load_history_state(repo, repo_root, graph, &previous);
+    if (cached < 0) {
+        fprintf(stderr, "gitlux: failed to load incremental history\n");
+        goto done;
+    }
+    if (cached) printf("  Reusing cached history; indexing new commits...\n");
+    if (walk_commits(repo, repo_root, graph, cached ? &previous : NULL) != 0) goto done;
+    result = 0;
+done:
+#ifdef GITLUX_TREE_SITTER
+    gl_clear_tree_sitter_calls();
+#endif
+    git_repository_free(repo);
+    git_libgit2_shutdown();
+    if (result != 0) gl_graph_free(graph);
+    return result;
 }

@@ -41,6 +41,8 @@ typedef struct {
     gl_edge *edges;
     size_t edge_count;
     size_t edge_capacity;
+    size_t *edge_slots;
+    size_t edge_slot_capacity;
 } gl_graph;
 
 int gl_graph_init(gl_graph *graph);
@@ -56,13 +58,26 @@ const char *gl_edge_type_name(gl_edge_type type);
 
 int gl_find_repository(const char *path, char *root, size_t root_size);
 int gl_build_repository(const char *repo_root, gl_graph *graph);
+int gl_save_history_state(const char *repo_root);
 
 int gl_extract_source(const char *repo_root, const char *relative_path,
                       gl_graph *graph);
+int gl_select_parser(const char *name);
+#ifdef GITLUX_TREE_SITTER
+int gl_extract_tree_sitter(const char *repo_root, const char *relative_path,
+                           gl_graph *graph);
+int gl_resolve_tree_sitter_calls(gl_graph *graph);
+void gl_clear_tree_sitter_calls(void);
+#endif
 
 int gl_save_graph(const char *repo_root, const gl_graph *graph);
 int gl_load_graph(const char *repo_root, gl_graph *graph);
 int gl_export_json(const gl_graph *graph, FILE *output);
+int gl_export_graph(const gl_graph *graph, const char *format, FILE *output);
+int gl_export_heatmap(const gl_graph *graph, const char *format, FILE *output);
+#ifdef GITLUX_DUCKDB
+int gl_export_duckdb(const gl_graph *graph, const char *format, const char *path);
+#endif
 int gl_export_json_file(const gl_graph *graph, const char *path);
 char *gl_strdup(const char *text);
 

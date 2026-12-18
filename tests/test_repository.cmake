@@ -21,6 +21,10 @@ foreach(i RANGE 1 80)
 endforeach()
 run_git(add .)
 run_git(commit -q -m fixture)
+file(APPEND "${repo}/nested/deep/final.py" "\ndef second_symbol():\n    pass\n")
+run_git(add nested/deep/final.py)
+run_git(commit -q -m second)
+run_git(gc --prune=now)
 
 execute_process(COMMAND "${GITLUX}" build "${repo}"
     RESULT_VARIABLE status OUTPUT_VARIABLE output ERROR_VARIABLE error)
@@ -28,7 +32,8 @@ if(NOT status EQUAL 0 OR NOT EXISTS "${repo}/.gitlux/graph.bin")
     message(FATAL_ERROR "Build failed (${status}): ${output}\n${error}")
 endif()
 if(NOT output MATCHES "opening nested/deep/final.py" OR
-   NOT output MATCHES "Files: 82" OR NOT output MATCHES "Build complete")
+   NOT output MATCHES "Files: 82" OR NOT output MATCHES "Commits: 2" OR
+   NOT output MATCHES "Build complete")
     message(FATAL_ERROR "Index was truncated or build did not complete: ${output}\n${error}")
 endif()
 
@@ -41,8 +46,8 @@ endif()
 run_git(update-index --index-version 4)
 execute_process(COMMAND "${GITLUX}" build "${repo}"
     RESULT_VARIABLE status OUTPUT_QUIET ERROR_VARIABLE error)
-if(status EQUAL 0 OR NOT error MATCHES "unsupported Git index version 4")
-    message(FATAL_ERROR "Unsupported index should fail explicitly (${status}): ${error}")
+if(NOT status EQUAL 0)
+    message(FATAL_ERROR "Version 4 index build failed (${status}): ${error}")
 endif()
 
 file(REMOVE_RECURSE "${repo}")
